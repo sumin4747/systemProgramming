@@ -1,0 +1,33 @@
+# 빌드 결과물
+bin/
+*.o
+
+# 실행 중 생성되는 파일
+run/
+logs/
+*.sock
+config/*.bak
+
+# 비밀값
+.env
+
+# Python
+__pycache__/
+*.pyc
+venv/
+.venv/
+
+# LaTeX 중간 파일 (PDF는 제출하므로 무시하지 않음)
+*.aux
+*.log
+*.out
+*.toc
+*.synctex.gz
+*.fls
+*.fdb_latexmk
+*.xdv
+
+# OS / 편집기
+.DS_Store
+.vscode/
+.idea/

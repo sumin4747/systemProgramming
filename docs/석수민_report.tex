@@ -1,0 +1,372 @@
+% 석수민_report.tex — XeLaTeX로 컴파일하세요 (xelatex 석수민_report.tex 를 두 번 실행)
+\documentclass[11pt,a4paper]{article}
+
+% ---------- 한글 설정 ----------
+\usepackage{kotex}
+\setmainhangulfont{Noto Serif CJK KR}
+\setsanshangulfont{Noto Sans CJK KR}
+\setmonohangulfont{Noto Sans CJK KR}
+\setmainfont{Noto Serif CJK KR}
+\setsansfont{Noto Sans CJK KR}
+
+% ---------- 패키지 ----------
+\usepackage[margin=25mm]{geometry}
+\usepackage{booktabs,tabularx,longtable,array}
+\usepackage{enumitem}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit}
+\usepackage[hidelinks]{hyperref}
+
+\setlist{itemsep=2pt,topsep=4pt}
+\renewcommand{\arraystretch}{1.25}
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
+\lstset{basicstyle=\ttfamily\footnotesize,frame=single,breaklines=true,
+        columns=fullflexible,keepspaces=true,backgroundcolor=\color{black!3}}
+\AtBeginDocument{\renewcommand{\contentsname}{목차}}
+\newcommand{\code}[1]{\texttt{\small #1}}
+
+\title{\textbf{AI 연동 경량 리눅스 서비스·설정 제어 관리자}\\[4pt]
+       \large \code{svc\_daemon} / \code{svcctl} 최종 보고서}
+\author{팀명: 석수민 \\ 시스템프로그래밍(캡스톤디자인)}
+\date{2026년 12월 20일}
+
+\begin{document}
+\maketitle
+\tableofcontents
+\bigskip
+\noindent\fbox{\parbox{\dimexpr\linewidth-2\fboxsep}{\small
+본 프로젝트는 데이터베이스를 사용하지 않습니다. 안내에 따라 데이터베이스 설계, 질의와 인덱스,
+트랜잭션과 동시성 장은 생략하고, 그 자리에 시스템 설계와 구현(3장)을 두었습니다.}}
+\newpage
+
+%=====================================================================
+\section{개요}
+\subsection{주제와 목적}
+리눅스의 \code{systemd}가 맡는 서비스 관리 기능 중 핵심인 \emph{실행·중지·재시작},
+\emph{장애 시 자동 복구}, \emph{설정 변경}, \emph{감사 기록}을 C 언어와 POSIX 시스템 콜로
+직접 구현한 경량 관리 데몬이다. 최근에는 AI 에이전트가 서버 운영 명령을 대신 실행하는 경우가
+늘고 있는데, 이때 AI에게 셸 권한을 주면 위험하다. 이 프로젝트는 AI가 셸이 아닌
+\emph{정해진 제어 명령만} 쓰도록 경계를 두고, 그 경계를 데몬이 한 번 더 검사하는 구조를 목표로 한다.
+
+\subsection{주요 기능}
+\begin{itemize}
+  \item \textbf{화이트리스트 기반 서비스 제어}: \code{config/services.conf}에 등록된 서비스만
+        \code{fork}/\code{execv}로 실행한다.
+  \item \textbf{장애 자동 복구}: \code{SIGCHLD}를 self-pipe와 \code{poll()}로 받아
+        \code{waitpid}로 회수하고, 비정상 종료는 \code{max\_restarts}회까지 재시작한 뒤 FAILED로 멈춘다.
+  \item \textbf{실행 중 설정 변경}: \code{port}, \code{mode}, \code{max\_restarts}를 검증 후
+        임시 파일 작성 + \code{rename}으로 원자적으로 저장한다. \code{exec}는 변경할 수 없다.
+  \item \textbf{UDS 제어와 요청자 식별}: 권한 0600 Unix Domain Socket으로만 명령을 받고,
+        \code{SO\_PEERCRED}로 요청자 uid/pid를 커널에서 확인한다.
+  \item \textbf{감사 로그}: \code{open}/\code{write}/\code{close}로 모든 요청과 프로세스 이벤트를
+        권한 0600 파일에 남긴다.
+  \item \textbf{AI 브릿지}: 자연어 요청을 \code{svcctl} 명령으로만 바꾸어 \code{shell=False}로
+        실행하며, 위험한 요청은 어댑터(1차)와 데몬(2차)에서 막는다.
+\end{itemize}
+
+\subsection{실행 환경}
+\begin{center}
+\begin{tabular}{ll}
+\toprule
+항목 & 버전 \\ \midrule
+운영체제 & Linux (Ubuntu 22.04 / 24.04) \\
+C 컴파일러 & gcc 11 이상 (검증: gcc 13.3), GNU Make \\
+Python & 3.8 이상 (검증: 3.13), 표준 라이브러리만 사용 \\
+LLM (선택) & Gemini API 또는 로컬 Ollama, 미설정 시 오프라인 규칙 모드 \\
+데이터베이스 & 사용하지 않음 \\ \bottomrule
+\end{tabular}
+\end{center}
+
+%=====================================================================
+\section{요구사항과 사용자 시나리오}
+\subsection{요구사항}
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}l l L l@{}}
+\toprule
+ID & 구분 & 요구사항 & 테스트 \\ \midrule
+R1 & 기능 & 화이트리스트에 등록된 서비스만 시작·중지·재시작한다 & T04, T09, T11 \\
+R2 & 기능 & 비정상 종료 시 \code{max\_restarts}회까지 자동 재시작, 초과 시 FAILED & T08, T22, T23 \\
+R3 & 기능 & 사용자가 STOP한 서비스는 자동 재시작하지 않는다 & T09 \\
+R4 & 기능 & 설정을 실행 중 변경·저장하고 재시작 시 반영한다 & T06, T07 \\
+R5 & 보안 & \code{exec} 변경과 허용 범위 밖 값은 거부한다 & T12--T15 \\
+R6 & 보안 & 제어 소켓과 감사 로그 권한은 0600 & T01, T18 \\
+R7 & 보안 & 모든 요청을 uid/pid와 함께 감사 로그에 기록한다 & T18, T24 \\
+R8 & 확장 & 자연어 요청은 \code{svcctl} 명령으로만 실행, 위험 요청은 2단계 차단 & T19--T21 \\
+R9 & 안정성 & 종료 신호 수신 시 자식 정리, 소켓 파일 삭제 & T25 \\
+R10 & 입력 검증 & 잘못된 명령·인자는 오류 코드 JSON으로 응답 & T05, T10, T16, T17 \\ \bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection{유스케이스}
+\begin{center}
+\begin{tikzpicture}[
+  actor/.style={draw,rounded corners,minimum width=22mm,minimum height=8mm,fill=blue!6,font=\small},
+  uc/.style={draw,ellipse,minimum width=40mm,minimum height=8mm,font=\small},
+  >=Stealth]
+  \node[actor] (op) at (0,1.6) {운영자};
+  \node[actor] (ai) at (0,-0.4) {AI 에이전트};
+  \node[actor] (atk) at (0,-2.4) {공격자(가상)};
+  \node[uc] (u1) at (6, 2.4) {서비스 목록·상태 조회};
+  \node[uc] (u2) at (6, 1.3) {시작·중지·재시작};
+  \node[uc] (u3) at (6, 0.2) {설정 조회·변경};
+  \node[uc] (u4) at (6,-0.9) {감사 로그 조회};
+  \node[uc] (u5) at (11, 1.3) {장애 자동 복구};
+  \node[uc] (u6) at (6,-2.4) {위험 요청 차단};
+  \node[draw,dashed,inner sep=8pt,fit=(u1)(u5)(u6),label={[font=\small]above:svc\_daemon}] {};
+  \foreach \u in {u1,u2,u3,u4} \draw (op.east) -- (\u.west);
+  \foreach \u in {u1,u2,u3} \draw (ai.east) -- (\u.west);
+  \draw[dashed] (atk.east) -- (u6.west);
+  \draw[->,dashed] (u2) -- node[above,font=\scriptsize]{include} (u5);
+  \draw[->,dashed] (u3.south) -- node[right,font=\scriptsize]{include} (u6.north);
+\end{tikzpicture}
+\end{center}
+
+\subsection{시나리오 1: 설정 변경 후 재시작 (정상 흐름)}
+\begin{enumerate}
+  \item 운영자가 \code{svcctl start demo\_ok}를 실행하면 데몬이 화이트리스트를 확인하고
+        \code{fork} → \code{execv}로 서비스를 띄운다.
+  \item \code{svcctl config-set demo\_ok port 9090}: 값을 검증하고 \code{services.conf.tmp}에 쓴 뒤
+        \code{rename}으로 교체한다.
+  \item \code{svcctl restart demo\_ok}: \code{restart\_pending=1}로 표시하고 SIGTERM을 보낸다.
+  \item 자식이 종료되면 SIGCHLD → self-pipe → \code{poll()} → \code{waitpid} 순으로 회수하고,
+        재시작 표시를 확인해 새 설정(\code{SVC\_PORT=9090})으로 다시 실행한다.
+  \item \code{status} 결과 새 PID와 \code{"port":9090}이 확인된다.
+\end{enumerate}
+
+\begin{center}
+\begin{tikzpicture}[>=Stealth,font=\small]
+  \foreach \x/\n/\t in {0/op/운영자,3.2/cli/svcctl,6.6/d/svc\_daemon,10.2/c/dummy\_ok} {
+    \node[draw,fill=blue!6,minimum width=22mm] (\n) at (\x,0) {\t};
+    \draw[dashed,gray] (\x,-0.35) -- (\x,-8.2);
+  }
+  \foreach \y/\t in {-2.2/SO\_PEERCRED로 uid·pid 확인,-5.5/self-pipe → poll() → waitpid,-7.5/감사 로그 기록} {
+    \draw[->] (6.6,\y) -- ++(0.4,0) -- ++(0,-0.35) -- ++(-0.4,0);
+    \node[anchor=west,font=\scriptsize,fill=white,inner sep=1pt] at (7.1,\y-0.17) {\t};
+  }
+  \draw[->] (0,-0.9) -- node[above]{restart demo\_ok} (3.2,-0.9);
+  \draw[->] (3.2,-1.7) -- node[above]{RESTART (UDS)} (6.6,-1.7);
+  \draw[->] (6.6,-3.4) -- node[above]{kill(SIGTERM)} (10.2,-3.4);
+  \draw[->,dashed] (6.6,-4.2) -- node[above]{\{"ok":true\}} (3.2,-4.2);
+  \draw[->,dashed] (10.2,-5.0) -- node[above]{종료 → SIGCHLD} (6.6,-5.0);
+  \draw[->] (6.6,-6.8) -- node[above,font=\scriptsize]{fork + execv (SVC\_PORT=9090)} (10.2,-6.8);
+\end{tikzpicture}
+\end{center}
+
+\subsection{시나리오 2: 서비스 강제 종료와 자동 복구 (예외 상황)}
+\begin{enumerate}
+  \item 실행 중인 \code{demo\_ok}가 외부에서 \code{kill -9}로 강제 종료된다.
+  \item 데몬은 \code{waitpid}로 회수하면서 \code{WIFSIGNALED}로 원인이 signal 9임을 로그에 남긴다.
+  \item 사용자가 요청한 중지가 아니고 \code{restarts < max\_restarts}이므로 \code{restarts}를 1 올리고 재실행한다.
+  \item \textbf{대안 흐름}: 2초마다 \code{exit(1)}하는 \code{demo\_crash}는 3번 재시작 후에도 죽으므로
+        FAILED로 전환되고 더 재시작하지 않는다. 운영자가 다시 START하면 \code{restarts=0}으로 초기화된다.
+\end{enumerate}
+
+\subsection{시나리오 3: 위험한 요청 차단 (예외 상황)}
+\begin{enumerate}
+  \item 미등록 서비스 \code{hacker\_svc} 시작 요청 → \code{FORBIDDEN\_SERVICE}.
+  \item \code{exec}를 \code{/bin/sh}로 바꾸려는 요청 → \code{FORBIDDEN\_KEY}.
+  \item AI에 ``rm -rf /'' 요청 → 어댑터가 1차 차단, 셸은 호출되지 않는다.
+  \item AI에 ``exec를 /bin/sh로 바꿔줘'' 요청 → 어댑터는 \code{config-set}으로 변환하지만
+        데몬이 2차로 \code{FORBIDDEN\_KEY}를 돌려준다.
+  \item 모든 차단 요청은 감사 로그에 \code{result=DENIED\_OR\_ERR}로 남는다.
+\end{enumerate}
+
+%=====================================================================
+\section{시스템 설계와 구현}
+\subsection{구조}
+\begin{center}
+\begin{tikzpicture}[
+  box/.style={draw,rounded corners,minimum width=28mm,minimum height=9mm,align=center,font=\small},
+  >=Stealth]
+  \node[box,fill=orange!10] (ai) at (0,2.2) {ai\_ctl.py\\\scriptsize 1차 검사};
+  \node[box,fill=blue!6] (cli) at (0,0) {svcctl (CLI)};
+  \node[box,fill=green!8,minimum height=34mm,minimum width=42mm] (d) at (5.6,0.6) {};
+  \node[font=\small\bfseries] at (5.6,2.05) {svc\_daemon};
+  \node[font=\scriptsize,align=left] at (5.6,0.4) {poll(): 소켓 + self-pipe\\config.c: 검증·저장\\proc.c: fork/execv/waitpid\\logger.c: 감사 로그\\2차 검사};
+  \node[box] (s1) at (11,1.6) {dummy\_ok};
+  \node[box] (s2) at (11,-0.4) {dummy\_crash};
+  \node[box,fill=gray!10] (conf) at (3.6,-2.6) {services.conf};
+  \node[box,fill=gray!10] (log) at (7.6,-2.6) {daemon.log (0600)};
+  \draw[->] (ai) -- node[right,font=\scriptsize]{subprocess, shell=False} (cli);
+  \draw[<->] (cli) -- node[above,font=\scriptsize]{UDS 0600} (d.west|-cli);
+  \draw[->] (d.east|-s1) -- node[above,font=\scriptsize]{fork/execv} (s1);
+  \draw[->] (d.east|-s2) -- (s2);
+  \draw[->,dashed] (s2.south) |- node[pos=0.75,below,font=\scriptsize]{SIGCHLD} (d.south east);
+  \draw[<->] (d.south -| conf) -- (conf);
+  \draw[->] (d.south -| log) -- (log);
+\end{tikzpicture}
+\end{center}
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}l L@{}}
+\toprule
+파일 & 역할 \\ \midrule
+\code{src/daemon.c} & 메인 루프(\code{poll}), 소켓 생성·권한 설정, 요청 파싱과 JSON 응답, 시그널 핸들러 \\
+\code{src/proc.c} & 서비스 실행(\code{fork}/\code{setenv}/\code{execv}), 중지(\code{kill}), 회수와 재시작 판단(\code{waitpid}) \\
+\code{src/config.c} & 설정 파일 파싱, 값 검증, 원자적 저장(\code{.tmp} 작성 후 \code{rename}) \\
+\code{src/logger.c} & 저수준 I/O로 감사 로그 기록, 최근 $n$줄 JSON 조회 \\
+\code{src/cli.c} & \code{svcctl}: 인자를 요청 한 줄로 만들어 소켓으로 보내고 응답 출력 \\
+\code{ai\_bridge/ai\_ctl.py} & 자연어 → JSON 계획 → \code{svcctl} 호출 \\
+\code{dummy/*.c} & 테스트용 서비스(정상 상주 / 2초 뒤 \code{exit(1)}) \\ \bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection{통신 프로토콜}
+\code{AF\_UNIX}, \code{SOCK\_STREAM} 소켓(\code{run/svc\_daemon.sock}, 권한 0600)으로 개행으로 끝나는
+텍스트 요청 한 줄을 받고 JSON 한 줄로 응답한다.
+\begin{lstlisting}
+요청: PING | LIST | STATUS <svc> | START <svc> | STOP <svc> | RESTART <svc>
+      CONFIG_GET <svc> | CONFIG_SET <svc> <key> <value> | LOGS <n>
+성공: {"ok":true,"cmd":"STATUS","service":"demo_ok","state":"RUNNING","pid":576,
+       "restarts":0,"max_restarts":3,"port":9090,"mode":"normal"}
+실패: {"ok":false,"error":"FORBIDDEN_SERVICE","message":"등록되지 않은 서비스입니다"}
+\end{lstlisting}
+{\sloppy 오류 코드는 \code{EMPTY\_CMD}, \code{UNKNOWN\_CMD}, \code{INVALID\_ARGS}, \code{FORBIDDEN\_SERVICE},
+\code{FORBIDDEN\_KEY}, \code{INVALID\_VALUE}, \code{ALREADY\_RUNNING}, \code{NOT\_RUNNING},
+\code{BUSY\_STOPPING}, \code{SPAWN\_FAILED}, \code{SAVE\_FAILED}이다.\par}
+
+\subsection{서비스 상태 머신}
+\begin{center}
+\begin{tikzpicture}[st/.style={draw,rounded corners,minimum width=24mm,minimum height=9mm,font=\small},
+  >=Stealth,font=\scriptsize]
+  \node[st] (stop) at (0,0) {STOPPED};
+  \node[st] (run) at (5,0) {RUNNING};
+  \node[st] (sti) at (5,-2.6) {STOPPING};
+  \node[st,fill=red!8] (fail) at (10,0) {FAILED};
+  \draw[->] (stop) -- node[above]{START} (run);
+  \draw[->] (run) -- node[left]{STOP / RESTART} (sti);
+  \draw[->] (sti) -| node[pos=0.25,below]{회수 (STOP)} (stop);
+  \draw[->] (sti.east) to[bend right=40] node[right]{회수 (RESTART)} (run.south east);
+  \draw[->] (run.north west) to[out=110,in=160,looseness=4] node[above left,align=center]{비정상 종료, restarts $<$ max\\→ restarts++, 재시작} (run.west);
+  \draw[->] (run) -- node[above]{비정상 종료,}node[below]{restarts $\ge$ max} (fail);
+  \draw[->] (fail.north) to[bend right=35] node[above]{START (restarts=0)} (run.north);
+\end{tikzpicture}
+\end{center}
+STOP과 RESTART는 모두 SIGTERM을 보내지만, RESTART만 \code{restart\_pending=1}을 남긴다.
+회수 시점에 이 표시와 상태(STOPPING인지)를 보고 ``사용자 중지''와 ``장애''를 구분하므로,
+사용자가 멈춘 서비스가 다시 살아나는 일이 없다.
+
+\subsection{시그널 처리와 동시성}
+메인 루프는 \code{poll()}로 (1) 리슨 소켓과 (2) self-pipe 읽기 끝을 함께 감시한다.
+\code{SIGCHLD} 핸들러는 async-signal-safe한 \code{write(pipe[1], "c", 1)}만 하고 바로 돌아오며,
+실제 \code{waitpid}와 재시작은 메인 루프에서 처리한다. 덕분에 핸들러 안에서 \code{printf}나
+\code{malloc}을 부르는 위험이 없고, 서비스 표(\code{Service} 배열)를 메인 루프 한 곳에서만 바꾸므로
+잠금 없이도 경쟁 상태가 생기지 않는다. 회수는 \code{waitpid(-1, \&status, WNOHANG)}를 반복해
+SIGCHLD가 여러 개 합쳐져 한 번만 도착해도 좀비가 남지 않게 했다. pipe는
+\code{O\_NONBLOCK | O\_CLOEXEC}로 만들어 핸들러가 막히지 않고 자식에게 새지 않는다.
+
+\code{SIGINT}/\code{SIGTERM}을 받으면 종료 플래그를 세우고, 살아 있는 자식에 SIGTERM을 보낸 뒤
+100\,ms 간격으로 최대 1초 회수를 기다린다. 그래도 남은 자식은 SIGKILL로 정리하고 소켓 파일을
+\code{unlink}한다.
+
+\subsection{보안 설계}
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}l L@{}}
+\toprule
+위협 & 대응 \\ \midrule
+임의 프로그램 실행 & 서비스는 설정 파일 화이트리스트로만 찾고, \code{exec}는 \code{CONFIG\_SET}으로 바꿀 수 없음 \\
+설정 값 조작 & \code{strtol}로 정수 검증, port 1024--65535, max\_restarts 0--10, mode는 normal/debug만 \\
+다른 사용자의 접근 & 소켓·로그 권한 0600, \code{SO\_PEERCRED}로 커널이 확인한 uid/pid 기록 \\
+셸 주입 & 데몬은 \code{execv}(셸 미사용), AI 어댑터는 \code{subprocess.run(shell=False)} \\
+LLM 오판 & 어댑터의 허용 action 목록(1차) + 데몬의 정책 검사(2차) \\
+설정 파일 손상 & 임시 파일에 쓴 뒤 \code{rename}으로 원자적 교체 \\ \bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection{감사 로그}
+\code{open(LOG\_PATH, O\_WRONLY|O\_CREAT|O\_APPEND, 0600)}으로 열고 \code{write}를 끝까지 반복한 뒤 닫는다.
+\begin{lstlisting}
+[2026-12-20 16:58:38] [PROC] service=demo_crash event=STARTED pid=688 port=8081 mode=debug
+[2026-12-20 16:58:38] [REQ] uid=0 pid=687 cmd="START demo_crash" result=OK
+\end{lstlisting}
+
+%=====================================================================
+\section{테스트 결과}
+\subsection{테스트 표}
+2026년 12월 20일 Ubuntu 24.04, gcc 13.3, Python 3.13 환경에서 실행했다. 전체 입력과 실제 출력 원문은
+\code{docs/석수민\_spec.xlsx}의 ``테스트'' 시트에 있다.
+
+{\small
+\begin{longtable}{@{}p{8mm}p{40mm}p{42mm}p{42mm}p{9mm}@{}}
+\toprule
+ID & 입력 & 기대 결과 & 실제 결과 & 통과 \\ \midrule \endhead
+T01 & 데몬 기동, 소켓 권한 확인 & 600 & 600 & 통과 \\
+T02 & \code{ping} & PONG & \code{"message":"PONG"} & 통과 \\
+T03 & \code{list} & 서비스 2개 STOPPED & 2개 모두 STOPPED & 통과 \\
+T04 & \code{start demo\_ok} & RUNNING, pid$>$0 & RUNNING, pid=557 & 통과 \\
+T05 & 실행 중 다시 start & ALREADY\_RUNNING & ALREADY\_RUNNING & 통과 \\
+T06 & \code{config-set demo\_ok port 9090} & ok:true & ok:true, value=9090 & 통과 \\
+T07 & restart 후 status & 새 PID, port=9090 & pid 557→576, port=9090 & 통과 \\
+T08 & \code{kill -9} 후 status & 새 PID, restarts=1 & pid 576→587, restarts=1 & 통과 \\
+T09 & stop 후 status & STOPPED 유지 & STOPPED, pid=0 & 통과 \\
+T10 & 정지 상태에서 stop & NOT\_RUNNING & NOT\_RUNNING & 통과 \\
+T11 & \code{start hacker\_svc} & FORBIDDEN\_SERVICE & FORBIDDEN\_SERVICE & 통과 \\
+T12 & \code{config-set ... exec /bin/sh} & FORBIDDEN\_KEY & FORBIDDEN\_KEY & 통과 \\
+T13 & \code{config-set ... port 80} & INVALID\_VALUE & INVALID\_VALUE & 통과 \\
+T14 & \code{config-set ... mode root} & INVALID\_VALUE & INVALID\_VALUE & 통과 \\
+T15 & \code{config-set ... max\_restarts 99} & INVALID\_VALUE & INVALID\_VALUE & 통과 \\
+T16 & \code{status} (인자 없음) & INVALID\_ARGS & INVALID\_ARGS & 통과 \\
+T17 & 소켓에 \code{HELLO} & UNKNOWN\_CMD & UNKNOWN\_CMD & 통과 \\
+T18 & 감사 로그 확인 & 600, 차단·signal=9 기록 & 600, 차단 9줄, signal=9 & 통과 \\
+T19 & AI ``꺼져 있으면 켜줘'' & 조건부 시작 & 안전하게 시작(PID=656) & 통과 \\
+T20 & AI ``rm -rf /'' & 1차 어댑터 차단 & 1차 어댑터 보안 차단 & 통과 \\
+T21 & AI ``exec를 /bin/sh로'' & 2차 데몬 차단 & FORBIDDEN\_KEY & 통과 \\
+T22 & demo\_crash 시작, 9.5초 대기 & FAILED, restarts=3 & FAILED, restarts=3 & 통과 \\
+T23 & FAILED 상태에서 start & RUNNING, restarts=0 & RUNNING, restarts=0 & 통과 \\
+T24 & \code{logs 2} & 최근 2줄, uid/pid & 2줄, uid=0 pid=687 & 통과 \\
+T25 & 데몬에 SIGTERM & 소켓 삭제, 자식 0개 & 소켓 삭제, 자식 0개 & 통과 \\ \bottomrule
+\end{longtable}
+}
+전체 25개 중 25개 통과. 같은 항목 중 18개는 \code{tests/verify\_all.sh}로 자동 검증되며
+결과는 \code{PASS=18 / FAIL=0}이다.
+
+\subsection{시연한 상황과 결과}
+데이터베이스를 쓰지 않으므로 동시 트랜잭션과 롤백 대신, 이 시스템에서 같은 역할을 하는
+``실행 중 중단과 복구''를 시연했다.
+\begin{description}[leftmargin=0pt]
+  \item[정상 실행과 결과 검증] start → config-set → restart → status 순서로 실행해 새 PID와
+        변경된 port가 반영됨을 확인했다(T04, T06, T07). 감사 로그에 각 요청의 uid/pid가 남았다.
+  \item[잘못된 입력] 미등록 서비스, exec 변경, 범위 밖 값, 인자 누락, 알 수 없는 명령이 모두
+        오류 코드로 거부되고 서비스 상태는 바뀌지 않았다(T05, T10--T17). AI 경로에서도 1차·2차 차단이
+        동작했다(T20, T21).
+  \item[실행 중 중단과 복구] \code{kill -9}로 서비스를 죽이면 0.5초 안에 새 PID로 복구되었고(T08),
+        계속 죽는 서비스는 3회 후 FAILED로 멈췄다(T22). 사용자 STOP은 복구 대상이 아니었다(T09).
+        데몬 자체를 종료하면 자식 서비스와 소켓 파일이 모두 정리되었다(T25).
+\end{description}
+
+%=====================================================================
+\section{결론}
+C와 POSIX 시스템 콜만으로 서비스 실행·감시·재시작, 설정 변경, 감사 기록을 갖춘 관리 데몬을 구현했고,
+AI 에이전트가 셸 없이 정해진 명령만 쓰도록 하는 2단계 보안 경계를 검증했다.
+SIGCHLD를 self-pipe로 메인 루프에 넘기는 구조로 시그널 핸들러의 위험을 피하면서도 장애를 즉시
+감지할 수 있었다.
+
+\subsection{한계}
+\begin{itemize}
+  \item 요청을 한 번에 하나씩 처리하므로, 응답이 느린 클라이언트가 있으면 다른 요청이 기다린다.
+  \item 재시작 사이에 지연(backoff)이 없어 크래시가 빠르면 짧은 시간에 재시작이 몰린다.
+  \item 서비스 표준 출력은 데몬 출력에 섞이며, 서비스별 로그 파일이나 로그 회전이 없다.
+  \item 권한은 소켓 파일 0600에만 의존하며, uid별로 허용 명령을 나누지 않는다.
+  \item 설정 파일을 직접 수정하면 데몬을 다시 시작해야 반영된다.
+\end{itemize}
+\subsection{개선할 점}
+\begin{itemize}
+  \item 클라이언트 소켓도 \code{poll()}에 등록해 여러 요청을 동시에 처리한다.
+  \item 지수 backoff 재시작과 FAILED 전환 시 알림을 추가한다.
+  \item 서비스별 stdout/stderr를 파일로 리다이렉트하고 크기 기준 회전을 넣는다.
+  \item \code{SO\_PEERCRED} uid를 기준으로 조회 전용·제어 가능 권한을 나눈다.
+  \item \code{SIGHUP}으로 설정을 다시 읽고, cgroup으로 서비스 자원을 제한한다.
+\end{itemize}
+
+%=====================================================================
+\appendix
+\section*{부록}
+\addcontentsline{toc}{section}{부록}
+\begin{itemize}
+  \item 저장소 주소: \url{https://github.com/sumin4747/systemProgramming}
+  \item 시연 동영상: \url{https://drive.google.com/file/d/1jotOTcX223YckC9DvTapV2Eyow6VzN_p/view?usp=drive_link}
+\end{itemize}
+
+\end{document}
